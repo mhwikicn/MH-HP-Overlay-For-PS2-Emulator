@@ -4,6 +4,7 @@ import sys
 import time
 
 import pymem
+import win32gui
 import yaml
 import signal
 import ctypes
@@ -87,24 +88,50 @@ def header():
     print(f"Exit with {exit_hotkey} or close the application.\n")
 
 
-GAME_MAP = {
-    "モンスターハンター2（dos）": "MH2",
-    "モンスターハンターG": "MHG",
-    r"(Monster Hunter|モンスターハンター)": "MH",
-}
-
-
-def current_game(win_title: str):
-    for pattern, info in GAME_MAP.items():
-        if re.search(pattern, win_title):
-            return info
-    return None
-
-
 def set_initial_pointer(process_handle, base_address, pointer):
     for game_id, data in pointer.items():
         if game_id in read_string(process_handle, base_address + data["game_id_pointer"]):
             return data["hp_pointer"]
+
+
+def detect_game(pid, base_address, game_pointers):
+    process_handle = pymem.process.open(pid)
+    for game, pointer in game_pointers.items():
+        if set_initial_pointer(process_handle, base_address, pointer):
+            return game
+    return None
+
+
+APP_TITLE_PATTERN = re.compile(r"^pcsx2\b", re.IGNORECASE)
+
+
+def is_pcsx2_game_window(win):
+    try:
+        if "pcsx2" not in (win.process_name or "").lower():
+            return False
+        title = (win.title or "").strip()
+        if not title:
+            return False
+        if APP_TITLE_PATTERN.match(title) and " - " not in title:
+            return False
+        return True
+    except Exception:
+        return False
+
+
+def find_pcsx2_window(ahk):
+    windows = ahk.find_windows(func=is_pcsx2_game_window)
+    if not windows:
+        return None
+
+    def area(win):
+        try:
+            rect = win32gui.GetWindowRect(int(str(win.id), 0))
+            return max(0, rect[2] - rect[0]) * max(0, rect[3] - rect[1])
+        except Exception:
+            return 0
+
+    return max(windows, key=area)
 
 
 def get_crown(size, crowns, enable):

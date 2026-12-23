@@ -7,9 +7,9 @@ import win32gui
 from ahk import AHK, Position
 from PySide6.QtCore import QTimer, Qt, QThread, Signal, qInstallMessageHandler
 from PySide6.QtGui import QColorConstants
-from modules.mh import get_mh_data
-from modules.mhg import get_mhg_data
-from modules.mh2 import get_mh2_data
+from modules.mh import get_mh_data, initial_pointer as mh_initial_pointer
+from modules.mhg import get_mhg_data, initial_pointer as mhg_initial_pointer
+from modules.mh2 import get_mh2_data, initial_pointer as mh2_initial_pointer
 from modules.monsters_mh import MonstersMH
 from modules.monsters_mh2 import MonstersMH2
 from modules.pcsx2 import get_memory_base_address
@@ -23,7 +23,9 @@ from modules.utils import (
     get_crown,
     clear_screen,
     header,
-    current_game,
+    detect_game,
+    find_pcsx2_window,
+    is_pcsx2_game_window,
     max_monsters,
     max_status,
     logger_init,
@@ -35,6 +37,12 @@ from modules.utils import (
     Translator
 )
 from ahk_wmutil import wmutil_extension
+
+GAME_POINTERS = {
+    "MH": mh_initial_pointer,
+    "MHG": mhg_initial_pointer,
+    "MH2": mh2_initial_pointer,
+}
 
 
 class DataFetcher(QThread):
@@ -87,6 +95,7 @@ class Overlay(QWidget):
         self.win_title = None
         self.process_name = None
         self.pid = None
+        self.window = None
         self.timeout = (20 * 60) + 1  # 20 minutes
         self.counter = self.timeout
         self.timeout_start = time.time()
@@ -113,10 +122,6 @@ class Overlay(QWidget):
         self.initialize_ui()
 
     def initialize_ui(self):
-        target_window_title = r"(Monster Hunter|モンスターハンター|モンスターハンターG|モンスターハンター2（dos）)"
-        not_responding_title = r" \([\w\s]+\)"
-        end_regex_title = "$"
-        not_responding_title = r" \([\w\s]+\)$"
         ahk = AHK(version="v2", extensions=[wmutil_extension])
 
         if self.debugger:
@@ -253,14 +258,10 @@ class Overlay(QWidget):
         layout.addLayout(lm_layout)
         layout.addLayout(sm_layout)
 
-        self.update_position(ahk, layout, target_window_title, not_responding_title, end_regex_title)
+        self.update_position(ahk, layout)
 
         timer1 = QTimer(self)
-        timer1.timeout.connect(
-            lambda: self.update_position(
-                ahk, layout, target_window_title, not_responding_title, end_regex_title
-            )
-        )
+        timer1.timeout.connect(lambda: self.update_position(ahk, layout))
         timer1.start(10)
 
         ahk.add_hotkey(
@@ -271,9 +272,7 @@ class Overlay(QWidget):
         )
         ahk.add_hotkey(
             f"~{self.hotkey} Up",
-            callback=lambda: self.toggle_borderless_screen(
-                ahk, target_window_title, not_responding_title, end_regex_title
-            ),
+            callback=lambda: self.toggle_borderless_screen(ahk),
         )
         ahk.start_hotkeys()
 
@@ -282,6 +281,7 @@ class Overlay(QWidget):
         timer2.start(1000)
 
     def start_data_fetcher(self, labels, label_layouts, status_labels, status_layouts):
+        self.stop_data_fetcher()
         self.data_fetcher = DataFetcher(
             self.pid, self.game, self.base_address, self.show_small_monsters
         )
@@ -290,15 +290,31 @@ class Overlay(QWidget):
         )
         self.data_fetcher.start()
 
+    def stop_data_fetcher(self):
+        if self.data_fetcher:
+            self.data_fetcher.terminate()
+            self.data_fetcher.wait(1000)
+            self.data_fetcher = None
+
     @staticmethod
-    def get_window(ahk, target_window_title, not_responding_title, end_regex_title):
-        win = None
-        win_not_responding = ahk.find_window(
-            title=target_window_title + not_responding_title + end_regex_title, title_match_mode="RegEx"
-        )
-        if not win_not_responding:
-            win = ahk.find_window(title=target_window_title + end_regex_title, title_match_mode="RegEx")
-        return win
+    def get_window(ahk):
+        return find_pcsx2_window(ahk)
+
+    @staticmethod
+    def is_window_valid(win):
+        if win is None:
+            return False
+        try:
+            if not win32gui.IsWindow(int(str(win.id), 0)):
+                return False
+        except (TypeError, ValueError):
+            return False
+        return is_pcsx2_game_window(win)
+
+    def ensure_window(self, ahk):
+        if not self.is_window_valid(self.window):
+            self.window = self.get_window(ahk)
+        return self.window
 
     @staticmethod
     def get_window_position(hwnd):
@@ -315,9 +331,11 @@ class Overlay(QWidget):
         else:
             self.monster_selected = 0
 
-    def toggle_borderless_screen(self, ahk, target_window_title, not_responding_title, end_regex_title):
+    def toggle_borderless_screen(self, ahk):
         try:
-            win = self.get_window(ahk, target_window_title, not_responding_title, end_regex_title)
+            win = self.ensure_window(ahk)
+            if not win:
+                return
             monitor = win.get_monitor()
             target = self.get_window_position(win.id)
             win.set_style("^0xC00000")
@@ -351,18 +369,34 @@ class Overlay(QWidget):
                 log_error(f'Toggle Borderless Error: {error}')
 
     def wait_init_game(self, labels, label_layouts, status_labels, status_layouts):
-        if not self.is_open_window:
+        game = None
+        if self.is_open_window and self.process_name and "pcsx2" in self.process_name.lower():
+            try:
+                if not self.base_address:
+                    base_address = get_memory_base_address(self.pid, self.process_name)
+                    if base_address and base_address > 0:
+                        self.base_address = base_address
+                if self.base_address:
+                    game = detect_game(self.pid, self.base_address, GAME_POINTERS)
+            except Exception as error:
+                if self.debugger:
+                    log_error(f'Detect Game Error: {error}')
+                self.base_address = None
+
+        if not game:
+            if not self.is_open_window:
+                self.base_address = None
+                self.window = None
+            self.stop_data_fetcher()
             if self.running:
                 clear_screen()
                 header()
-            if self.data_fetcher:
-                self.data_fetcher.terminate()
             self.hide()
             self.running = False
+            self.game = None
             self.monster_selected = 0
             self.counter -= 1
-            self.base_address = None
-            m, s = divmod(self.counter, 60)
+            m, s = divmod(max(self.counter, 0), 60)
             if self.counter >= 0:
                 red_text = TextColor.red("No game running.")
                 yellow_text = TextColor.yellow(f"{m:02d}:{s:02d}")
@@ -370,19 +404,22 @@ class Overlay(QWidget):
                 print(f"\r{text}", end="", flush=True)
             if time.time() > self.timeout_start + self.timeout:
                 sys.exit()
-        elif "pcsx2" in self.process_name:
-            if not self.base_address:
-                self.base_address = get_memory_base_address(self.pid, self.process_name)
-                if self.base_address and self.base_address > 0:
-                    self.start_data_fetcher(labels, label_layouts, status_labels, status_layouts)
-            if not self.running:
-                clear_screen()
-                header()
-            self.running = True
-            self.counter = self.timeout
-            self.timeout_start = time.time()
-            text = TextColor.green(f"{self.game} running.")
-            print(f"\r{text}", end="", flush=True)
+            return
+
+        if self.game != game:
+            self.game = game
+            self.start_data_fetcher(labels, label_layouts, status_labels, status_layouts)
+        elif self.data_fetcher is None or not self.data_fetcher.isRunning():
+            self.start_data_fetcher(labels, label_layouts, status_labels, status_layouts)
+
+        if not self.running:
+            clear_screen()
+            header()
+        self.running = True
+        self.counter = self.timeout
+        self.timeout_start = time.time()
+        text = TextColor.green(f"{self.game} running.")
+        print(f"\r{text}", end="", flush=True)
 
     def update_show(self, data, labels, label_layouts, status_labels, status_layouts):
         for index, label in enumerate(labels):
@@ -507,15 +544,20 @@ class Overlay(QWidget):
                 label.setParent(None)
             self.show()
 
-    def update_position(self, ahk, layout, target_window_title, not_responding_title, end_regex_title):
+    def update_position(self, ahk, layout):
         try:
-            win = self.get_window(ahk, target_window_title, not_responding_title, end_regex_title)
+            win = self.ensure_window(ahk)
+            if not win:
+                raise Exception("PCSX2 window not found")
             target = self.get_window_position(win.id)
             monitor = win.get_monitor()
             scale_factor = monitor.scale_factor
             self.process_name = win.process_name
-            self.pid = win.pid
-            self.game = current_game(win.title)
+            pid = win.pid
+            if pid != self.pid:
+                self.pid = pid
+                self.base_address = None
+                self.game = None
             self.resize(self.minimumSizeHint())
             self.is_borderless = monitor.size[0] <= target.width and monitor.size[1] - 1 <= target.height
 

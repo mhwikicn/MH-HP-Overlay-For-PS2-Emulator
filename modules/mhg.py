@@ -1,4 +1,3 @@
-import re
 from time import time
 from math import ceil
 
@@ -79,18 +78,7 @@ if __name__ == "__main__":
     class Test:
         start = time()
         ahk = AHK(version="v2")
-        keys_regex = "|".join(map(re.escape, initial_pointer.keys()))
-        target_window_title = r"モンスターハンターG"
-        not_responding_title = r" \([\w\s]+\)"
-        end_regex_title = "$"
-        win = None
-        not_responding = ahk.find_window(
-            title=target_window_title + not_responding_title + end_regex_title, title_match_mode="RegEx"
-        )
-        if not not_responding:
-            win = ahk.find_window(
-                title=target_window_title + end_regex_title, title_match_mode="RegEx"
-            )
+        win = ahk.find_window(func=lambda w: "pcsx2" in w.process_name.lower())
 
         if win and "pcsx2" in win.process_name:
             base_address = get_memory_base_address(win.pid, win.process_name)

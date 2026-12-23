@@ -42,8 +42,8 @@ To use the overlay, simply open the `MH-HP-PS2-Overlay.exe` file.
 > [!IMPORTANT]  
 > If the overlay is not working properly, try running it with administrator privileges to ensure it functions correctly. If you're unsure how to do this, you can check this [guide](https://www.majorgeeks.com/content/page/how_to_run_an_app_as_administrator_in_windows_10.html).
 
-> [!CAUTION]  
-> **Do not rename the default game title** shown in the PCSX2 game list, otherwise the Overlay may not work or detect the game correctly. If you want to restore the original title, you can use the **Restore** option next to the field where it was modified.
+> [!NOTE]  
+> The Overlay identifies the running game by its game ID (serial) read from the emulator's memory, not by the window title. Renaming the game title in the PCSX2 game list or using a different language title (e.g. English instead of Japanese) will not affect detection.
 
 If one of the games from the [compatibility list](#compatibility) isn't running in the emulator, you will see a red message in the overlay console saying **No game running** and a countdown starting from 20 minutes. When the countdown reaches zero, the overlay will automatically close to save resources.
 
