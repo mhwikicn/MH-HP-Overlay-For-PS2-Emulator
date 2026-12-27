@@ -12,7 +12,7 @@ from modules.mhg import get_mhg_data, initial_pointer as mhg_initial_pointer
 from modules.mh2 import get_mh2_data, initial_pointer as mh2_initial_pointer
 from modules.monsters_mh import MonstersMH
 from modules.monsters_mh2 import MonstersMH2
-from modules.pcsx2 import get_memory_base_address
+from modules.pcsx2 import get_memory_base_candidates
 from modules.config import ConfigOverlay, ConfigLayout, ConfigColors
 from PySide6.QtWidgets import QApplication, QWidget, QLabel, QVBoxLayout, QHBoxLayout, QSizePolicy
 from modules.utils import (
@@ -24,8 +24,10 @@ from modules.utils import (
     clear_screen,
     header,
     detect_game,
-    find_pcsx2_window,
-    is_pcsx2_game_window,
+    memory_signature,
+    find_pcsx2_windows,
+    pick_game_window,
+    is_foreground_window,
     max_monsters,
     max_status,
     logger_init,
@@ -96,6 +98,9 @@ class Overlay(QWidget):
         self.process_name = None
         self.pid = None
         self.window = None
+        self.ahk = None
+        self.base_candidates = {}
+        self.samples = {}
         self.timeout = (20 * 60) + 1  # 20 minutes
         self.counter = self.timeout
         self.timeout_start = time.time()
@@ -123,6 +128,7 @@ class Overlay(QWidget):
 
     def initialize_ui(self):
         ahk = AHK(version="v2", extensions=[wmutil_extension])
+        self.ahk = ahk
 
         if self.debugger:
             logger_init(".log")
@@ -282,23 +288,26 @@ class Overlay(QWidget):
 
     def start_data_fetcher(self, labels, label_layouts, status_labels, status_layouts):
         self.stop_data_fetcher()
-        self.data_fetcher = DataFetcher(
+        fetcher = DataFetcher(
             self.pid, self.game, self.base_address, self.show_small_monsters
         )
-        self.data_fetcher.data_fetched.connect(
-            lambda data: self.update_show(data, labels, label_layouts, status_labels, status_layouts)
+        fetcher.data_fetched.connect(
+            lambda data, f=fetcher: self.update_show(
+                data, f, labels, label_layouts, status_labels, status_layouts
+            )
         )
-        self.data_fetcher.start()
+        self.data_fetcher = fetcher
+        fetcher.start()
 
     def stop_data_fetcher(self):
         if self.data_fetcher:
+            try:
+                self.data_fetcher.data_fetched.disconnect()
+            except (RuntimeError, TypeError):
+                pass
             self.data_fetcher.terminate()
             self.data_fetcher.wait(1000)
             self.data_fetcher = None
-
-    @staticmethod
-    def get_window(ahk):
-        return find_pcsx2_window(ahk)
 
     @staticmethod
     def is_window_valid(win):
@@ -307,14 +316,9 @@ class Overlay(QWidget):
         try:
             if not win32gui.IsWindow(int(str(win.id), 0)):
                 return False
-        except (TypeError, ValueError):
+            return "pcsx2" in (win.process_name or "").lower()
+        except Exception:
             return False
-        return is_pcsx2_game_window(win)
-
-    def ensure_window(self, ahk):
-        if not self.is_window_valid(self.window):
-            self.window = self.get_window(ahk)
-        return self.window
 
     @staticmethod
     def get_window_position(hwnd):
@@ -333,8 +337,8 @@ class Overlay(QWidget):
 
     def toggle_borderless_screen(self, ahk):
         try:
-            win = self.ensure_window(ahk)
-            if not win:
+            win = self.window
+            if not self.is_window_valid(win):
                 return
             monitor = win.get_monitor()
             target = self.get_window_position(win.id)
@@ -370,23 +374,73 @@ class Overlay(QWidget):
 
     def wait_init_game(self, labels, label_layouts, status_labels, status_layouts):
         game = None
-        if self.is_open_window and self.process_name and "pcsx2" in self.process_name.lower():
+        windows = find_pcsx2_windows(self.ahk) if self.ahk else {}
+
+        for pid in list(self.base_candidates):
+            if pid not in windows:
+                self.base_candidates.pop(pid, None)
+                self.samples.pop(pid, None)
+        for pid in list(self.samples):
+            if pid not in windows:
+                self.samples.pop(pid, None)
+
+        alive = []
+        for pid, wins in windows.items():
             try:
-                if not self.base_address:
-                    base_address = get_memory_base_address(self.pid, self.process_name)
-                    if base_address and base_address > 0:
-                        self.base_address = base_address
-                if self.base_address:
-                    game = detect_game(self.pid, self.base_address, GAME_POINTERS)
+                candidates = self.base_candidates.get(pid)
+                if candidates is None:
+                    candidates = get_memory_base_candidates(pid, wins[0].process_name)
+                    self.base_candidates[pid] = candidates
+
+                detected = None
+                hp_pointer = None
+                base_address = None
+                for candidate in candidates:
+                    try:
+                        found, pointer = detect_game(pid, candidate, GAME_POINTERS)
+                    except Exception:
+                        continue
+                    if found:
+                        detected, hp_pointer, base_address = found, pointer, candidate
+                        break
+
+                if not detected:
+                    self.samples.pop(pid, None)
+                    continue
+
+                sample = memory_signature(pid, base_address, hp_pointer)
+                previous = self.samples.get(pid)
+                if previous is None:
+                    self.samples[pid] = sample
+                    continue
+                if sample[1] == previous[1]:
+                    if self.debugger:
+                        log_error(f'{detected} (pid {pid}) memory is not changing, treat as not running')
+                    continue
+                self.samples[pid] = sample
+                alive.append((pid, pick_game_window(wins, detected), detected, base_address))
             except Exception as error:
                 if self.debugger:
-                    log_error(f'Detect Game Error: {error}')
-                self.base_address = None
+                    log_error(f'Detect Game Error (pid {pid}): {error}')
+                self.samples.pop(pid, None)
+                self.base_candidates.pop(pid, None)
+
+        if alive:
+            chosen = next((item for item in alive if is_foreground_window(item[1])), None)
+            if chosen is None:
+                chosen = next((item for item in alive if item[0] == self.pid), alive[0])
+            pid, win, game, base_address = chosen
+            self.pid = pid
+            self.process_name = win.process_name
+            self.window = win
+            self.base_address = base_address
+        else:
+            self.pid = None
+            self.process_name = None
+            self.window = None
+            self.base_address = None
 
         if not game:
-            if not self.is_open_window:
-                self.base_address = None
-                self.window = None
             self.stop_data_fetcher()
             if self.running:
                 clear_screen()
@@ -406,10 +460,15 @@ class Overlay(QWidget):
                 sys.exit()
             return
 
-        if self.game != game:
-            self.game = game
-            self.start_data_fetcher(labels, label_layouts, status_labels, status_layouts)
-        elif self.data_fetcher is None or not self.data_fetcher.isRunning():
+        needs_start = (
+            self.game != game
+            or self.data_fetcher is None
+            or not self.data_fetcher.isRunning()
+            or self.data_fetcher.pid != self.pid
+            or self.data_fetcher.base_address != self.base_address
+        )
+        self.game = game
+        if needs_start:
             self.start_data_fetcher(labels, label_layouts, status_labels, status_layouts)
 
         if not self.running:
@@ -421,7 +480,9 @@ class Overlay(QWidget):
         text = TextColor.green(f"{self.game} running.")
         print(f"\r{text}", end="", flush=True)
 
-    def update_show(self, data, labels, label_layouts, status_labels, status_layouts):
+    def update_show(self, data, fetcher, labels, label_layouts, status_labels, status_layouts):
+        if fetcher is not self.data_fetcher or not self.running or not self.game:
+            return
         for index, label in enumerate(labels):
             if data['total'][0] == 0:
                 for i in range(0, max_status):
@@ -546,18 +607,12 @@ class Overlay(QWidget):
 
     def update_position(self, ahk, layout):
         try:
-            win = self.ensure_window(ahk)
-            if not win:
+            win = self.window
+            if not self.is_window_valid(win):
                 raise Exception("PCSX2 window not found")
             target = self.get_window_position(win.id)
             monitor = win.get_monitor()
             scale_factor = monitor.scale_factor
-            self.process_name = win.process_name
-            pid = win.pid
-            if pid != self.pid:
-                self.pid = pid
-                self.base_address = None
-                self.game = None
             self.resize(self.minimumSizeHint())
             self.is_borderless = monitor.size[0] <= target.width and monitor.size[1] - 1 <= target.height
 

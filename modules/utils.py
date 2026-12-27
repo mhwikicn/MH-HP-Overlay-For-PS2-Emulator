@@ -2,6 +2,7 @@ import os
 import re
 import sys
 import time
+import hashlib
 
 import pymem
 import win32gui
@@ -97,41 +98,116 @@ def set_initial_pointer(process_handle, base_address, pointer):
 def detect_game(pid, base_address, game_pointers):
     process_handle = pymem.process.open(pid)
     for game, pointer in game_pointers.items():
-        if set_initial_pointer(process_handle, base_address, pointer):
-            return game
-    return None
+        hp_pointer = set_initial_pointer(process_handle, base_address, pointer)
+        if hp_pointer:
+            return game, hp_pointer
+    return None, None
+
+
+def memory_signature(pid, base_address, hp_pointer=None):
+    process_handle = pymem.process.open(pid)
+    kernel_digest = hashlib.sha1(
+        pymem.memory.read_bytes(process_handle, base_address, 0x40000)
+    ).digest()
+    game_digest = None
+    if hp_pointer:
+        start = max(0, hp_pointer - 0x8000)
+        game_digest = hashlib.sha1(
+            pymem.memory.read_bytes(process_handle, base_address + start, 0x40000)
+        ).digest()
+    return kernel_digest, game_digest
+
+
+def window_area(win):
+    try:
+        rect = win32gui.GetWindowRect(int(str(win.id), 0))
+        return max(0, rect[2] - rect[0]) * max(0, rect[3] - rect[1])
+    except Exception:
+        return 0
 
 
 APP_TITLE_PATTERN = re.compile(r"^pcsx2\b", re.IGNORECASE)
+NON_GAME_TITLE_PATTERN = re.compile(r"\b(log|debugger|console)\b", re.IGNORECASE)
+GAME_TITLE_PATTERNS = {
+    "MH2": re.compile(r"monster hunter 2|モンスターハンター2", re.IGNORECASE),
+    "MHG": re.compile(r"monster hunter g|モンスターハンターg", re.IGNORECASE),
+    "MH": re.compile(r"monster hunter|モンスターハンター", re.IGNORECASE),
+}
 
 
-def is_pcsx2_game_window(win):
-    try:
-        if "pcsx2" not in (win.process_name or "").lower():
-            return False
-        title = (win.title or "").strip()
-        if not title:
-            return False
-        if APP_TITLE_PATTERN.match(title) and " - " not in title:
-            return False
+def _title_matches_game(title, game):
+    pattern = GAME_TITLE_PATTERNS.get(game)
+    return bool(pattern and title and pattern.search(title))
+
+
+def is_game_window_title(title, game=None):
+    title = (title or "").strip()
+    if not title:
+        return False
+    if _title_matches_game(title, game):
         return True
+    if APP_TITLE_PATTERN.match(title):
+        return False
+    if NON_GAME_TITLE_PATTERN.search(title):
+        return False
+    return True
+
+
+def pick_game_window(windows, game=None):
+    if not windows:
+        return None
+
+    valid = []
+    for win in windows:
+        try:
+            if is_game_window_title(win.title, game):
+                valid.append(win)
+        except Exception:
+            continue
+    if not valid:
+        valid = list(windows)
+
+    if game:
+        matched = []
+        for win in valid:
+            try:
+                if _title_matches_game((win.title or "").strip(), game):
+                    matched.append(win)
+            except Exception:
+                continue
+        if matched:
+            return max(matched, key=window_area)
+
+    return max(valid, key=window_area)
+
+
+def is_foreground_window(win):
+    try:
+        return win32gui.GetForegroundWindow() == int(str(win.id), 0)
     except Exception:
         return False
 
 
-def find_pcsx2_window(ahk):
-    windows = ahk.find_windows(func=is_pcsx2_game_window)
-    if not windows:
-        return None
-
-    def area(win):
+def find_pcsx2_windows(ahk):
+    def is_pcsx2(win):
         try:
-            rect = win32gui.GetWindowRect(int(str(win.id), 0))
-            return max(0, rect[2] - rect[0]) * max(0, rect[3] - rect[1])
+            return "pcsx2" in (win.process_name or "").lower()
         except Exception:
-            return 0
+            return False
 
-    return max(windows, key=area)
+    try:
+        windows = ahk.find_windows(func=is_pcsx2)
+    except Exception:
+        return {}
+
+    result = {}
+    for win in windows:
+        try:
+            pid = win.pid
+        except Exception:
+            continue
+        result.setdefault(pid, []).append(win)
+    return result
 
 
 def get_crown(size, crowns, enable):
